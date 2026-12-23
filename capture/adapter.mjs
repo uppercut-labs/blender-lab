@@ -97,10 +97,12 @@ export function encodeReplay(recipe) {
  */
 function blenderFailure(error, { executable, timeoutMs, logPath }) {
   const code = failureCode(error, 'BLENDER_SCENARIO_FAILED');
+  // The kit keeps the operating system's own code on the cause.
+  const systemCode = failureCode(error.cause, '');
   if (code === 'OPERATION_CANCELLED') return new CappyAdapterError(code, 'Blender scenario cancelled');
   if (code === 'OPERATION_TIMEOUT') return new CappyAdapterError('BLENDER_TIMEOUT', `Blender scenario exceeded ${timeoutMs / 1000} seconds`);
-  if (code === 'ENOENT') return new CappyAdapterError('BLENDER_NOT_FOUND', `Blender was not found at "${executable}"; set BLENDER_BIN to its executable`);
-  if (code === 'EACCES') return new CappyAdapterError('BLENDER_NOT_FOUND', `"${executable}" is not an executable; set BLENDER_BIN to Blender's`);
+  if (systemCode === 'ENOENT') return new CappyAdapterError('BLENDER_NOT_FOUND', `Blender was not found at "${executable}"; set BLENDER_BIN to its executable`);
+  if (systemCode === 'EACCES') return new CappyAdapterError('BLENDER_NOT_FOUND', `"${executable}" is not an executable; set BLENDER_BIN to Blender's`);
   return new CappyAdapterError('BLENDER_SCENARIO_FAILED', `Blender failed (${failureMessage(error)}); see ${logPath}`);
 }
 
