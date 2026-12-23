@@ -1,8 +1,8 @@
 # Cappy and Blender Lab
 
-This is a lab-owned Blender adapter for the released **@uppercut-labs/cappy 0.1.0** controller. The package bundles the official Cappy agent skill at `node_modules/@uppercut-labs/cappy/.agents/skills/cappy/SKILL.md`. The unscoped npm package `cappy` belongs to a different project; do not install it.
+This is a lab-owned Blender adapter for the released **@uppercut-labs/cappy 2.0.0** controller. The package bundles the official Cappy agent skill at `node_modules/@uppercut-labs/cappy/.agents/skills/cappy/SKILL.md`. The unscoped npm package `cappy` belongs to a different project; do not install it.
 
-Cappy owns launch, session storage, replay handoff, OBS recording and media processing. Blender Lab owns 36 implemented experiments and their verification. This adapter implements Cappy's version 1 loopback WebSocket protocol. Planned atlas entries are not runnable recipes.
+Cappy owns launch, session storage, replay handoff, OBS recording and media processing. Blender Lab owns 36 implemented experiments and their verification. This adapter speaks Cappy's version 1 loopback WebSocket protocol through **@uppercut-labs/cappy-adapter 2.0.0**. Planned atlas entries are not runnable recipes.
 
 ## Install and inspect
 
@@ -48,11 +48,29 @@ BLENDER_LAB_SCENARIO=BL-003 BLENDER_LAB_VALUE=1.5 npx cappy record -C . --config
 npx cappy replay <returned-session-id> --no-capture -C . --config cappy.config.example.json --json
 ```
 
-`BLENDER_LAB_SCENARIO` defaults to `BL-001`; `BLENDER_LAB_VALUE` defaults to `1`. Supported values are finite numbers from `0.1` to `2`, matching Blender's panel control. The scenario protocol accepts a `value` parameter with that same range. Unknown parameters, presentation overrides, invalid replay digests and failed Blender checks return structured failures. Heartbeats remain responsive during the Blender process; cancel stops it. A 120-second timeout also stops Blender, escalating to forced termination after two seconds if needed. The adapter waits for process exit and closed output pipes before writing its log. An early stop fails rather than declaring an unfinished lab verified.
+`BLENDER_LAB_SCENARIO` defaults to `BL-001`; `BLENDER_LAB_VALUE` defaults to `1`. Supported values are finite numbers from `0.1` to `2`, matching Blender's panel control. The scenario protocol accepts a `value` parameter with that same range. Every refusal and failure has its own code, listed below. Heartbeats remain responsive during the Blender process; cancel stops it. A 120-second timeout also stops Blender, escalating to forced termination after two seconds if needed. The adapter waits for the process to exit before writing its log, which keeps the last million characters of Blender's output. An early stop fails rather than declaring an unfinished lab verified.
 
-The advertised capabilities are `scenarios` (26 parameterized recipes), `freeform_recording` (Cappy's session lifecycle for one automatically completed recipe), and `replay` (rebuild and verify). Arbitrary UI editing, deterministic cross-runtime replay, time scaling, alternate cameras, seeking and snapshots are not implemented.
+The advertised capabilities are `scenarios` (36 parameterized recipes), `freeform_recording` (Cappy's session lifecycle for one automatically completed recipe), and `replay` (rebuild and verify). Arbitrary UI editing, deterministic cross-runtime replay, time scaling, alternate cameras, seeking and snapshots are not implemented.
 
 Output is local and ignored: `.cappy/sessions/` contains sessions/recipes/timelines; `../build/cappy/` contains scenes/evidence/logs. `verification.json` records host, package version, session IDs and evidence after every implemented scenario passes. Do not commit generated artifacts.
+
+`verify` reads the results of Cappy 2.0, which say `kind`, and those of 1.x, which say `ok`.
+
+## Failure codes
+
+Cappy shows the adapter's code as `adapterCode` in the error details.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_PARAMETERS` | An unknown parameter, or a value outside 0.1 to 2; for `record`, also an unknown `BLENDER_LAB_SCENARIO` |
+| `SCENARIO_NOT_FOUND` | No implemented lab has that ID |
+| `UNSUPPORTED_PRESENTATION` | A preset asked for a presentation override |
+| `REPLAY_UNSUPPORTED`, `REPLAY_CORRUPT` | The replay is not a Blender Lab recipe, or its digest does not match |
+| `BLENDER_NOT_FOUND` | `BLENDER_BIN` does not name an executable |
+| `BLENDER_TIMEOUT` | Blender ran for longer than 120 seconds |
+| `BLENDER_SCENARIO_FAILED` | Blender exited with an error; the message names its log |
+| `BLENDER_EVIDENCE_INVALID` | Blender finished without evidence that this lab and value passed |
+| `EARLY_STOP` | The recording was stopped before Blender had verified the lab |
 
 ## Capture acceptance remains separate
 
@@ -60,7 +78,7 @@ This adapter currently launches Blender in background mode. Its timeline measure
 
 A future visible adapter must prepare the same scene inside Blender, signal ready only when the intended view is visible, apply the parameter when Cappy starts, and report events when they actually appear. Then the user must have a running OBS and confirm an existing scene shows only the intended Blender window before the first recording. The official Cappy skill says never to create, edit or switch OBS scenes/settings on the user's behalf; preserve this boundary. Keep any OBS WebSocket password only in an environment variable, never in config, logs or Git.
 
-The protocol tests use an explicitly injected mock lab runner. They prove handshake, immediate post-welcome requests, parameter validation, heartbeat, scenario/replay lifecycle, digest validation, failure propagation and cancellation. Only `npm run verify` with the real Blender executable establishes Blender playback acceptance, and neither check establishes screen capture acceptance.
+The protocol tests use an explicitly injected mock lab runner and a socket inside the test process; the runner tests use a small Node process in place of Blender. They prove immediate post-welcome requests, parameter validation, heartbeat, scenario/replay lifecycle, digest validation, failure codes, cancellation and process cleanup. Only `npm run verify` with the real Blender executable establishes Blender playback acceptance, and neither check establishes screen capture acceptance.
 
 The 17 newer adapters map the recipe scalar to their first numeric control, or an enum choice when no numeric control exists. Typed control maps and complete per-control replay are outside Cappy v1. See [operations](../docs/OPERATIONS.md) for the mapping and [build status](../docs/BUILD_STATUS.md) for actually executed recipe qualification.
 

@@ -107,3 +107,19 @@ BL-058 and BL-059 compare real 96x72 rendered pixels for environment direction/e
 The implementation fixes include actual 5.2 RepeatItem/socket types and modifier RNA, explicit dependency-graph invalidation, an initially singular IK chain, stale evaluations from driven and animated channels sharing one target, packed recovery-material persistence, valid-control identity comparisons, and the independent review's shared-image/staged-material defects. Full B-ticket profiles, capture and human gates remain open.
 
 Reproduce the selected batch with `python scripts/wave.py test --blender PATH --labs BL-016 BL-033 BL-035 BL-036 BL-037 BL-038 BL-039 BL-040 BL-058 BL-059 --timeout 180`. The wave now defaults to all 27 typed adapters. Use the [background operator command](OPERATIONS.md#background-only-acceptance) for focus-preserving reset checks, `feature_failures.py` for negative mechanisms, and [Cappy subset verification](../capture/README.md) for recipe replay.
+
+## Capture adapter on cappy-adapter 2.0
+
+Checked on 2026-12-22 on macOS arm64 with Blender **5.3.0**, build **02f0899d78e3**, and Node 24.22.3. This covers the Cappy adapter only; the Blender labs were not requalified on 5.3.0.
+
+| Gate | Result | Evidence scope |
+|---|---|---|
+| Protocol and runner | Passed | 16 tests; a Node process stands in for Blender |
+| Scenario listing | Passed | All 36 implemented IDs |
+| Real recipes | Passed | BL-001 and BL-016 recorded and replayed at value 1.25 in background Blender through Cappy 1.3.0; captured=false |
+| Earlier session | Passed | A BL-001 session recorded by the previous adapter replays without a warning |
+| Cancelled recording | Passed | Cappy exits 130 and no Blender process is left |
+| Cappy 2.0 results | Passed in tests | `verify` reads both result forms; no run against Cappy 2.0 itself |
+| Other 34 recipes, OBS capture | Not run | |
+
+Reproduce with `cd capture`, `npm ci`, `npm test`, then `BLENDER_BIN=/path/to/blender npm run verify -- BL-001 BL-016`.
