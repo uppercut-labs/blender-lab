@@ -1,10 +1,23 @@
-import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+// @ts-check
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CappyAdapterError, ENDPOINT_ENV, failureCode, failureMessage, inlineReplay, ProcessExitError, ProcessSupervisor, runAdapter } from '@uppercut-labs/cappy-adapter';
+
+/** @import { AdapterHandler, InlineReplay, Operation, OperationContext, OperationResult, ReplayHandoff, RunAdapterOptions, ScenarioDefinition } from '@uppercut-labs/cappy-adapter' */
+
+/** @typedef {{ readonly format: string, readonly lab: string, readonly value: number }} Recipe */
+/** @typedef {{ readonly output: string, readonly evidence: Readonly<Record<string, unknown>> }} LabResult */
+/** @typedef {(recipe: Recipe, options: { readonly signal: AbortSignal }) => Promise<LabResult>} Runner */
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const RECIPE_FORMAT = 'blender-lab-recipe-v1';
+/** How much of Blender's output `blender.log` keeps, from the end. */
+const LOG_CHARACTERS = 1_000_000;
+/** Blender gets this long to exit by itself before it is forced. */
+const GRACE_MS = 2000;
+
+/** @type {readonly ScenarioDefinition[]} */
 export const scenarios = [
   ['BL-016', 'Bake and material bridge'], ['BL-033', 'Geometry Nodes repeat machine'],
   ['BL-035', 'Typed node-group interface'], ['BL-036', 'Material graph migration'],
@@ -35,151 +48,210 @@ export const scenarios = [
   ['BL-031', 'Typography geometry desk'],
 ].map(([id, name]) => ({ id: id.toLowerCase(), name, parameters: { value: { type: 'number', minimum: 0.1, maximum: 2, default: 1 } }, requiredCapabilities: ['scenarios'] }));
 
-export function validateRecipe(recipe) {
-  if (!recipe || recipe.format !== 'blender-lab-recipe-v1' || !scenarios.some(s => s.id.toUpperCase() === recipe.lab)) {
-    throw new Error('Replay must contain a supported Blender Lab recipe');
+/**
+ * Checks a recipe and returns only the fields a recipe has.
+ * @param {unknown} candidate
+ * @returns {Recipe}
+ */
+export function validateRecipe(candidate) {
+  const recipe = /** @type {Partial<Recipe> | null | undefined} */ (candidate);
+  if (!recipe || recipe.format !== RECIPE_FORMAT || !scenarios.some(s => s.id.toUpperCase() === recipe.lab)) {
+    throw new CappyAdapterError('INVALID_PARAMETERS', 'A recipe must name a supported Blender Lab lab');
   }
   if (typeof recipe.value !== 'number' || !Number.isFinite(recipe.value) || recipe.value < 0.1 || recipe.value > 2) {
-    throw new Error('value must be a finite number from 0.1 to 2');
+    throw new CappyAdapterError('INVALID_PARAMETERS', 'value must be a finite number from 0.1 to 2');
   }
-  return { format: recipe.format, lab: recipe.lab, value: recipe.value };
+  return { format: recipe.format, lab: /** @type {string} */ (recipe.lab), value: recipe.value };
 }
 
-export async function decodeReplay(handoff) {
-  if (handoff.kind !== 'inline' || handoff.encoding !== 'base64' || handoff.format !== 'blender-lab-recipe-v1') {
-    throw new Error('Only inline Blender Lab recipe replays are supported');
+/**
+ * The recipe in a replay whose digest the kit has already checked.
+ * @param {Uint8Array} bytes
+ * @param {ReplayHandoff} handoff
+ * @returns {Recipe}
+ */
+export function decodeReplay(bytes, handoff) {
+  if (handoff.kind !== 'inline' || handoff.format !== RECIPE_FORMAT) {
+    throw new CappyAdapterError('REPLAY_UNSUPPORTED', 'Only inline Blender Lab recipe replays are supported');
   }
-  const bytes = Buffer.from(handoff.data, 'base64');
-  if (bytes.length > 1024 * 1024 || createHash('sha256').update(bytes).digest('hex') !== handoff.sha256) {
-    throw new Error('Replay payload digest or size is invalid');
-  }
-  return validateRecipe(JSON.parse(bytes.toString('utf8')));
-}
-
-export function encodeReplay(recipe) {
-  const bytes = Buffer.from(JSON.stringify(validateRecipe(recipe)));
-  return { kind: 'inline', encoding: 'base64', data: bytes.toString('base64'), sha256: createHash('sha256').update(bytes).digest('hex'), format: recipe.format };
-}
-
-export async function runBlender(recipe, { outputRoot, signal, executable = process.env.BLENDER_BIN || 'blender', timeoutMs = 120_000, spawnProcess = spawn } = {}) {
-  recipe = validateRecipe(recipe);
-  signal?.throwIfAborted();
-  if (typeof executable !== 'string' || !executable.trim()) throw new Error('BLENDER_BIN must name an executable');
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('Blender timeout must be positive');
-  const output = path.join(outputRoot || path.join(root, 'build', 'cappy'), recipe.lab, crypto.randomUUID());
-  await mkdir(output, { recursive: true });
-  signal?.throwIfAborted();
-  const args = ['--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1', '--python', path.join(root, 'scripts', 'entry.py'), '--', '--action', 'scenario', '--lab', recipe.lab, '--output', output, '--value', String(recipe.value)];
-  const child = spawnProcess(executable, args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-  const log = [];
-  child.stdout.on('data', chunk => log.push(chunk));
-  child.stderr.on('data', chunk => log.push(chunk));
-  let timer;
-  let forceTimer;
-  let abort;
   try {
-    await new Promise((resolve, reject) => {
-      let failure;
-      const terminate = error => {
-        if (failure) return;
-        failure = error;
-        child.kill();
-        forceTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
-      };
-      abort = () => terminate(new Error('Blender scenario cancelled'));
-      signal?.addEventListener('abort', abort, { once: true });
-      timer = setTimeout(() => terminate(new Error(`Blender scenario exceeded ${timeoutMs / 1000} seconds`)), timeoutMs);
-      child.once('error', error => { failure ||= error; });
-      // Wait for process exit and closed output pipes before publishing its log.
-      child.once('close', (code, killedBy) => failure ? reject(failure) : code === 0 ? resolve() : reject(new Error(`Blender failed (exit ${code}, signal ${killedBy}); see ${output}/blender.log`)));
-      if (signal?.aborted) abort();
-    });
-    const evidence = JSON.parse(await readFile(path.join(output, 'evidence.json'), 'utf8'));
-    if (evidence.labs?.length !== 1 || evidence.labs[0].id !== recipe.lab || evidence.labs[0].status !== 'passed' || evidence.labs[0].value !== recipe.value) throw new Error('Blender evidence did not confirm this lab and parameter passed');
-    return { output, evidence };
-  } finally {
-    clearTimeout(timer);
-    clearTimeout(forceTimer);
-    signal?.removeEventListener('abort', abort);
-    await writeFile(path.join(output, 'blender.log'), Buffer.concat(log));
+    return validateRecipe(JSON.parse(Buffer.from(bytes).toString('utf8')));
+  } catch (error) {
+    throw new CappyAdapterError('REPLAY_UNSUPPORTED', `The replay is not a Blender Lab recipe: ${failureMessage(error)}`);
   }
 }
 
-export function connectAdapter({ endpoint, token, runner = runBlender, recordingLab = process.env.BLENDER_LAB_SCENARIO || 'BL-001', recordingValue = Number(process.env.BLENDER_LAB_VALUE || 1) }) {
-  const url = new URL(endpoint);
-  if (url.protocol !== 'ws:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || url.username || url.password) throw new Error('Cappy endpoint must be a loopback ws:// URL');
-  if (typeof token !== 'string' || token.length < 16) throw new Error('CAPPY_SESSION_TOKEN is required');
-  const socket = new WebSocket(endpoint);
-  let active;
-  let welcomed = false;
-  const send = message => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
-  const fail = (op, code, error) => send({ type: 'failed', op, code, message: String(error.message || error).slice(0, 2000) });
-  const clear = () => { active?.abort.abort(); active = undefined; };
-  const execute = async operation => {
-    send({ type: 'started', op: operation.op });
-    const start = performance.now();
-    send({ type: 'event', op: operation.op, t: 0, event: 'SCENARIO_STARTED', payload: operation.recipe });
-    try {
-      const result = await runner(operation.recipe, { signal: operation.abort.signal });
-      if (active !== operation) return;
-      send({ type: 'event', op: operation.op, t: performance.now() - start, event: 'SCENARIO_VERIFIED', payload: { lab: operation.recipe.lab, value: operation.recipe.value } });
-      send({ type: 'completed', op: operation.op, result: { lab: operation.recipe.lab, value: operation.recipe.value, evidence: result.evidence, output: result.output, captured: false }, replay: encodeReplay(operation.recipe) });
-    } catch (error) {
-      if (active === operation) fail(operation.op, 'BLENDER_SCENARIO_FAILED', error);
-    } finally {
-      if (active === operation) active = undefined;
-    }
-  };
-  const prepare = (op, recipe, kind) => {
-    if (active) throw new Error('An operation is already active');
-    active = { op, recipe, kind, state: 'ready', abort: new AbortController() };
-    send({ type: 'ready', op });
-  };
-  socket.addEventListener('open', () => send({ type: 'hello', protocol: { min: 1, max: 1 }, token,
-    adapter: { name: 'blender-lab-cappy', version: '0.1.0' }, game: { id: 'blender-lab', name: 'Blender Lab' }, build: 'recipe-v1', capabilities: ['scenarios', 'freeform_recording', 'replay'] }));
-  // Keep this listener installed before welcome; the controller can prepare immediately.
-  socket.addEventListener('message', async event => {
-    let message;
-    try {
-      if (typeof event.data !== 'string' || Buffer.byteLength(event.data) > 4 * 1024 * 1024) throw new Error('Invalid frame');
-      message = JSON.parse(event.data);
-      if (message.type === 'welcome') { welcomed = true; send({ type: 'scenarios', scenarios }); return; }
-      if (message.type === 'reject' || message.type === 'error') { console.error(`Cappy ${message.code}: ${message.message}`); clear(); socket.close(); return; }
-      if (!welcomed) throw new Error('Controller sent a request before welcome');
-      if (message.type === 'ping') { send({ type: 'pong', nonce: message.nonce }); return; }
-      if (message.type === 'list_scenarios') { send({ type: 'scenarios', scenarios }); return; }
-      if (message.type === 'prepare_scenario') {
-        if (Object.keys(message.presentation || {}).length) throw new Error('Presentation overrides are not supported by this background adapter');
-        if (Object.keys(message.parameters || {}).some(key => key !== 'value')) throw new Error('Unknown scenario parameter');
-        if (!scenarios.some(s => s.id === message.scenario)) throw new Error('Unknown scenario');
-        prepare(message.op, validateRecipe({ format: 'blender-lab-recipe-v1', lab: message.scenario.toUpperCase(), value: message.parameters?.value ?? 1 }), 'scenario');
-      } else if (message.type === 'prepare_replay') {
-        if (Object.keys(message.presentation || {}).length) throw new Error('Presentation overrides are not supported');
-        prepare(message.op, await decodeReplay(message.replay), 'replay');
-      } else if (message.type === 'record_start') {
-        if (active) throw new Error('An operation is already active');
-        active = { op: message.op, recipe: validateRecipe({ format: 'blender-lab-recipe-v1', lab: recordingLab, value: recordingValue }), kind: 'record', state: 'running', abort: new AbortController() };
-        void execute(active);
-      } else if (message.type === 'start') {
-        if (active?.op !== message.op || active.state !== 'ready') throw new Error('start requires the prepared operation');
-        active.state = 'running'; void execute(active);
-      } else if (message.type === 'cancel') {
-        if (active?.op === message.op) clear();
-      } else if (message.type === 'stop') {
-        if (active?.op !== message.op || active.state !== 'running') throw new Error('stop requires a running operation');
-        fail(message.op, 'EARLY_STOP', new Error('Scenario stopped before Blender verification completed')); clear();
-      } else throw new Error(`Unsupported controller message: ${message.type}`);
-    } catch (error) {
-      if (typeof message?.op === 'string') fail(message.op, 'INVALID_PARAMETERS', error);
-      else { console.error(error.message); socket.close(1008, 'invalid controller message'); }
-    }
-  });
-  socket.addEventListener('close', clear);
-  socket.addEventListener('error', () => { console.error('Cappy WebSocket connection failed'); clear(); });
-  return socket;
+/**
+ * @param {Recipe} recipe
+ * @returns {InlineReplay}
+ */
+export function encodeReplay(recipe) {
+  return inlineReplay(Buffer.from(JSON.stringify(validateRecipe(recipe))), RECIPE_FORMAT);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { connectAdapter({ endpoint: process.env.CAPPY_ENDPOINT, token: process.env.CAPPY_SESSION_TOKEN }); }
-  catch (error) { console.error(error.message); process.exitCode = 1; }
+/**
+ * Names the cause of a Blender process that did not finish well.
+ * @param {Error} error
+ * @param {{ readonly executable: string, readonly timeoutMs: number, readonly logPath: string }} run
+ * @returns {CappyAdapterError}
+ */
+function blenderFailure(error, { executable, timeoutMs, logPath }) {
+  const code = failureCode(error, 'BLENDER_SCENARIO_FAILED');
+  if (code === 'OPERATION_CANCELLED') return new CappyAdapterError(code, 'Blender scenario cancelled');
+  if (code === 'OPERATION_TIMEOUT') return new CappyAdapterError('BLENDER_TIMEOUT', `Blender scenario exceeded ${timeoutMs / 1000} seconds`);
+  if (code === 'ENOENT') return new CappyAdapterError('BLENDER_NOT_FOUND', `Blender was not found at "${executable}"; set BLENDER_BIN to its executable`);
+  if (code === 'EACCES') return new CappyAdapterError('BLENDER_NOT_FOUND', `"${executable}" is not an executable; set BLENDER_BIN to Blender's`);
+  return new CappyAdapterError('BLENDER_SCENARIO_FAILED', `Blender failed (${failureMessage(error)}); see ${logPath}`);
 }
+
+/**
+ * Whether the evidence says that this lab passed with this value.
+ * @param {any} evidence
+ * @param {Recipe} recipe
+ * @returns {boolean}
+ */
+function confirms(evidence, recipe) {
+  const lab = evidence?.labs?.[0];
+  return evidence?.labs?.length === 1 && lab.id === recipe.lab && lab.status === 'passed' && lab.value === recipe.value;
+}
+
+/**
+ * Builds and verifies one lab in background Blender.
+ * @param {Recipe} candidate
+ * @param {{
+ *   readonly outputRoot?: string,
+ *   readonly signal?: AbortSignal,
+ *   readonly executable?: string,
+ *   readonly executableArgs?: readonly string[],
+ *   readonly timeoutMs?: number,
+ *   readonly supervisor?: ProcessSupervisor,
+ * }} [options] `executableArgs` go before Blender's own, for a wrapper or a stand-in.
+ * @returns {Promise<LabResult>}
+ */
+export async function runBlender(candidate, {
+  outputRoot = path.join(root, 'build', 'cappy'), signal, executable = process.env.BLENDER_BIN || 'blender',
+  executableArgs = [], timeoutMs = 120_000, supervisor = new ProcessSupervisor(),
+} = {}) {
+  const recipe = validateRecipe(candidate);
+  signal?.throwIfAborted();
+  const output = path.join(outputRoot, recipe.lab, crypto.randomUUID());
+  await mkdir(output, { recursive: true });
+  const args = [...executableArgs, '--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1', '--python', path.join(root, 'scripts', 'entry.py'), '--', '--action', 'scenario', '--lab', recipe.lab, '--output', output, '--value', String(recipe.value)];
+  const logPath = path.join(output, 'blender.log');
+  let blender = supervisor.start(executable, args, { cwd: root, ringChars: LOG_CHARACTERS, timeoutMs, graceMs: GRACE_MS, ...(signal === undefined ? {} : { signal }) });
+  // Settles once the process has exited and its output has been read.
+  const exit = await blender.exit;
+  await writeFile(logPath, blender.output.toString());
+  if (exit.error !== undefined || exit.code !== 0) {
+    throw blenderFailure(exit.error ?? new ProcessExitError(executable, args, exit, blender.output), { executable, timeoutMs, logPath });
+  }
+  /** @type {any} */
+  let evidence;
+  try {
+    evidence = JSON.parse(await readFile(path.join(output, 'evidence.json'), 'utf8'));
+  } catch (error) {
+    throw new CappyAdapterError('BLENDER_EVIDENCE_INVALID', `Blender left no readable evidence: ${failureMessage(error)}`);
+  }
+  if (!confirms(evidence, recipe)) throw new CappyAdapterError('BLENDER_EVIDENCE_INVALID', 'Blender evidence did not confirm this lab and parameter passed');
+  return { output, evidence };
+}
+
+/**
+ * Runs one recipe as a Cappy operation. Event times measure the background run, because no picture is presented.
+ * @param {Recipe} recipe
+ * @param {OperationContext} context
+ * @param {Runner} runner
+ * @returns {Promise<OperationResult>}
+ */
+async function execute(recipe, context, runner) {
+  const { lab, value } = recipe;
+  context.started();
+  const start = performance.now();
+  context.event('SCENARIO_STARTED', 0, recipe);
+  const { evidence, output } = await runner(recipe, { signal: context.signal });
+  context.event('SCENARIO_VERIFIED', performance.now() - start, { lab, value });
+  return { result: { lab, value, evidence, output, captured: false }, replay: encodeReplay(recipe) };
+}
+
+function stopEarly() {
+  throw new CappyAdapterError('EARLY_STOP', 'Scenario stopped before Blender verification completed');
+}
+
+/** @param {Readonly<Record<string, unknown>> | undefined} presentation */
+function refusePresentation(presentation) {
+  if (Object.keys(presentation ?? {}).length) {
+    throw new CappyAdapterError('UNSUPPORTED_PRESENTATION', 'Presentation overrides are not supported by this background adapter');
+  }
+}
+
+/**
+ * What the kit needs to run this adapter.
+ * @param {{ readonly runner: Runner, readonly recordingLab?: string, readonly recordingValue?: number }} options
+ * @returns {RunAdapterOptions}
+ */
+export function adapterOptions({ runner, recordingLab = process.env.BLENDER_LAB_SCENARIO || 'BL-001', recordingValue = Number(process.env.BLENDER_LAB_VALUE || 1) }) {
+  /**
+   * @param {Recipe} recipe
+   * @returns {Operation}
+   */
+  function operation(recipe) {
+    return { start: context => execute(recipe, context, runner), stop: stopEarly };
+  }
+  /** @type {AdapterHandler} */
+  const handler = {
+    prepareScenario({ scenario, parameters, presentation }) {
+      refusePresentation(presentation);
+      const unknown = Object.keys(parameters).find(key => key !== 'value');
+      if (unknown !== undefined) throw new CappyAdapterError('INVALID_PARAMETERS', `Unknown scenario parameter: ${unknown}`);
+      return operation(validateRecipe({ format: RECIPE_FORMAT, lab: scenario.id.toUpperCase(), value: parameters.value ?? 1 }));
+    },
+    prepareReplay({ bytes, handoff, presentation }) {
+      refusePresentation(presentation);
+      return operation(decodeReplay(bytes, handoff));
+    },
+    startRecording(_request, context) {
+      const recipe = validateRecipe({ format: RECIPE_FORMAT, lab: recordingLab, value: recordingValue });
+      // The recording completes by itself. Returning at once lets a stop that comes earlier reach `stopEarly`.
+      execute(recipe, context, runner).then(
+        ({ result, replay }) => context.completed(result, replay),
+        error => context.failed(failureCode(error, 'RECORD_FAILED'), failureMessage(error)),
+      );
+      return { stop: stopEarly };
+    },
+  };
+  return {
+    adapter: { name: 'blender-lab-cappy', version: '0.1.0' },
+    game: { id: 'blender-lab', name: 'Blender Lab' },
+    build: 'recipe-v1',
+    capabilities: ['scenarios', 'freeform_recording', 'replay'],
+    scenarios,
+    handler,
+  };
+}
+
+/**
+ * Cappy always listens on this computer, so an endpoint anywhere else is refused before the session token is sent.
+ * @param {string} endpoint
+ * @returns {void}
+ */
+export function requireLoopback(endpoint) {
+  const url = URL.parse(endpoint);
+  if (url?.protocol !== 'ws:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || url.username || url.password) {
+    throw new CappyAdapterError('ENDPOINT_REFUSED', `${ENDPOINT_ENV} must be a loopback ws:// URL`);
+  }
+}
+
+/** @returns {Promise<number>} */
+async function main() {
+  const endpoint = process.env[ENDPOINT_ENV];
+  try {
+    if (endpoint) requireLoopback(endpoint);
+  } catch (error) {
+    console.error(`blender-lab-cappy: ${failureMessage(error)}`);
+    return 2;
+  }
+  let supervisor = new ProcessSupervisor();
+  return runAdapter({ ...adapterOptions({ runner: (recipe, { signal }) => runBlender(recipe, { signal, supervisor }) }), supervisor });
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exit(await main());

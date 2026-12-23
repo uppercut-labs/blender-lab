@@ -5,6 +5,6 @@
   "adapter": { "host": "127.0.0.1", "port": 0, "expectedAdapter": "blender-lab-cappy", "requiredCapabilities": ["scenarios", "replay"] },
   "workspace": {},
   "timeouts": { "connectMs": 10000, "readyMs": 180000, "processMs": 180000 },
-  "presets": { "master-only": {} },
+  "presets": { "master-only": { "check": { "frozen": false, "sound": false } } },
   "defaultPreset": "master-only"
 }
