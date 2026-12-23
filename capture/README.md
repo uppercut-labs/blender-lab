@@ -1,8 +1,8 @@
 # Cappy and Blender Lab
 
-This is a lab-owned Blender adapter for the released **@uppercut-labs/cappy 2.0.0** controller. The package bundles the official Cappy agent skill at `node_modules/@uppercut-labs/cappy/.agents/skills/cappy/SKILL.md`. The unscoped npm package `cappy` belongs to a different project; do not install it.
+This is a lab-owned Blender adapter for the released **@uppercut-labs/cappy 2.0.3** controller. The package bundles the official Cappy agent skill at `node_modules/@uppercut-labs/cappy/.agents/skills/cappy/SKILL.md`. The unscoped npm package `cappy` belongs to a different project; do not install it.
 
-Cappy owns launch, session storage, replay handoff, OBS recording and media processing. Blender Lab owns 36 implemented experiments and their verification. This adapter speaks Cappy's version 1 loopback WebSocket protocol through **@uppercut-labs/cappy-adapter 2.0.0**. Planned atlas entries are not runnable recipes.
+Cappy owns launch, session storage, replay handoff, OBS recording and media processing. Blender Lab owns 36 implemented experiments and their verification. This adapter speaks Cappy's version 1 loopback WebSocket protocol through **@uppercut-labs/cappy-adapter 2.0.1**. Planned atlas entries are not runnable recipes.
 
 ## Install and inspect
 

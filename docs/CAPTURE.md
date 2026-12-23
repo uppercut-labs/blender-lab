@@ -1,6 +1,6 @@
 # Capture and motion evidence
 
-The optional adapter uses the released **@uppercut-labs/cappy 2.0.0** and **@uppercut-labs/cappy-adapter 2.0.0** NPM packages. Read [capture/README](../capture/README.md) for setup, commands, protocol boundaries and acceptance. The unrelated unscoped `cappy` package must not be used.
+The optional adapter uses the released **@uppercut-labs/cappy 2.0.3** and **@uppercut-labs/cappy-adapter 2.0.1** NPM packages. Read [capture/README](../capture/README.md) for setup, commands, protocol boundaries and acceptance. The unrelated unscoped `cappy` package must not be used.
 
 Thirty-six scenarios share the CLI operation/build/verification path with the native sidebar. Cappy recording stores lab ID and numeric input; replay launches Blender and repeats verification. Planned atlas entries are not recipes. This is recipe replay, not arbitrary editing or deterministic cross-version physics. Outputs stay in ignored `build/cappy/` and `capture/.cappy/`.
 

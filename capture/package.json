@@ -12,7 +12,7 @@
     "doctor": "cappy doctor -C . --config cappy.config.example.json --json"
   },
   "dependencies": {
-    "@uppercut-labs/cappy": "2.0.0",
-    "@uppercut-labs/cappy-adapter": "2.0.0"
+    "@uppercut-labs/cappy": "2.0.3",
+    "@uppercut-labs/cappy-adapter": "2.0.1"
   }
 }
