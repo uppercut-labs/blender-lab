@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
-import { EventEmitter } from 'node:events';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { WebSocketServer } from 'ws';
-import { connectAdapter, decodeReplay, encodeReplay, runBlender, scenarios, validateRecipe } from '../adapter.mjs';
+import { fileURLToPath } from 'node:url';
+import { CappyAdapter, readReplayHandoff } from '@uppercut-labs/cappy-adapter';
+import { adapterOptions, decodeReplay, encodeReplay, requireLoopback, runBlender, scenarios, validateRecipe } from '../adapter.mjs';
 
 const recipe = { format: 'blender-lab-recipe-v1', lab: 'BL-001', value: 1.25 };
+const standIn = { executable: process.execPath, executableArgs: [fileURLToPath(new URL('stand-in-blender.mjs', import.meta.url))] };
+const passes = async received => ({ output: 'test-only', evidence: { lab: received.lab, passed: true } });
+
+async function decode(handoff) { return decodeReplay(await readReplayHandoff(handoff), handoff); }
 
 test('all implemented recipes, numeric parameter validation and digest verification', async () => {
   const catalog = JSON.parse(await readFile(new URL('../../catalog.json', import.meta.url), 'utf8'));
@@ -19,129 +22,205 @@ test('all implemented recipes, numeric parameter validation and digest verificat
   for (const value of [0.1, 2]) assert.equal(validateRecipe({ ...recipe, value }).value, value);
   assert.equal(scenarios.every(s => s.parameters.value.maximum === 2), true);
   assert.throws(() => validateRecipe({ ...recipe, lab: '../not-a-lab' }));
-  assert.deepEqual(await decodeReplay(encodeReplay(recipe)), recipe);
-  await assert.rejects(decodeReplay({ ...encodeReplay(recipe), sha256: '0'.repeat(64) }));
-  await assert.rejects(decodeReplay({ kind: 'file', path: '/tmp/other' }));
-  assert.throws(() => connectAdapter({ endpoint: 'ws://example.com:47100', token: 'a'.repeat(32) }));
+  assert.deepEqual(await decode(encodeReplay(recipe)), recipe);
+  await assert.rejects(decode({ ...encodeReplay(recipe), sha256: '0'.repeat(64) }), { code: 'REPLAY_CORRUPT' });
 });
 
-test('Blender runner rejects invalid recipes and already cancelled work before launch', async () => {
-  let launches = 0;
-  const spawnProcess = () => { launches++; throw new Error('Should not launch'); };
-  await assert.rejects(runBlender({ ...recipe, value: 2.1 }, { spawnProcess }), /0.1 to 2/);
-  await assert.rejects(runBlender({ ...recipe, lab: '../escape' }, { spawnProcess }), /supported/);
-  const abort = new AbortController(); abort.abort();
-  await assert.rejects(runBlender(recipe, { signal: abort.signal, spawnProcess }));
-  assert.equal(launches, 0);
+test('the replay format has not changed', () => {
+  // The bytes and digest an earlier version of this adapter stored for this recipe.
+  assert.deepEqual(encodeReplay(recipe), {
+    kind: 'inline', encoding: 'base64', format: 'blender-lab-recipe-v1',
+    data: Buffer.from('{"format":"blender-lab-recipe-v1","lab":"BL-001","value":1.25}').toString('base64'),
+    sha256: 'b3de61074b68320035616da4ef04c93eb558e65b680b2be52adb4f1dba2fb586',
+  });
 });
 
-test('Blender cancellation waits for process close and writes its final output', async t => {
+test('only a loopback endpoint is accepted', () => {
+  for (const endpoint of ['ws://127.0.0.1:47100', 'ws://localhost:47100/x', 'ws://[::1]:47100']) requireLoopback(endpoint);
+  for (const endpoint of ['ws://example.com:47100', 'wss://127.0.0.1:1', 'ws://user:pass@127.0.0.1:1', 'nonsense']) {
+    assert.throws(() => requireLoopback(endpoint), { code: 'ENDPOINT_REFUSED' });
+  }
+});
+
+async function outputFolder(t) {
   const outputRoot = await mkdtemp(path.join(os.tmpdir(), 'blender-lab-cappy-test-'));
   t.after(() => rm(outputRoot, { recursive: true, force: true }));
-  const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
-  const abort = new AbortController();
-  let killed = false, settled = false;
-  child.kill = () => { killed = true; return true; };
-  const launched = new Promise(resolve => { child.launched = resolve; });
-  const task = runBlender(recipe, { outputRoot, signal: abort.signal, spawnProcess: () => { child.launched(); return child; } });
-  task.then(() => { settled = true; }, () => { settled = true; });
-  await launched;
-  abort.abort();
-  assert.equal(killed, true);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(settled, false);
-  child.stdout.emit('data', Buffer.from('Final Blender output\n'));
-  child.emit('close', null, 'SIGTERM');
-  await assert.rejects(task, /cancelled/);
+  return outputRoot;
+}
+
+async function readLog(outputRoot) {
   const [id] = await readdir(path.join(outputRoot, recipe.lab));
-  assert.equal(await readFile(path.join(outputRoot, recipe.lab, id, 'blender.log'), 'utf8'), 'Final Blender output\n');
+  return readFile(path.join(outputRoot, recipe.lab, id, 'blender.log'), 'utf8');
+}
+
+function standInMode(t, mode) {
+  process.env.STAND_IN_BLENDER = mode;
+  t.after(() => { delete process.env.STAND_IN_BLENDER; });
+}
+
+test('Blender runner rejects invalid recipes and already cancelled work before launch', async t => {
+  const outputRoot = await outputFolder(t);
+  await assert.rejects(runBlender({ ...recipe, value: 2.1 }, { ...standIn, outputRoot }), /0.1 to 2/);
+  await assert.rejects(runBlender({ ...recipe, lab: '../escape' }, { ...standIn, outputRoot }), /supported/);
+  await assert.rejects(runBlender(recipe, { ...standIn, outputRoot, signal: AbortSignal.abort() }));
+  assert.deepEqual(await readdir(outputRoot), []);
 });
 
-test('Blender timeout requests termination and rejects after process close', async t => {
-  const outputRoot = await mkdtemp(path.join(os.tmpdir(), 'blender-lab-cappy-timeout-'));
-  t.after(() => rm(outputRoot, { recursive: true, force: true }));
-  const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
-  let kills = 0;
-  child.kill = () => { kills++; setImmediate(() => child.emit('close', null, 'SIGTERM')); return true; };
-  await assert.rejects(runBlender(recipe, { outputRoot, timeoutMs: 10, spawnProcess: () => child }), /exceeded/);
-  assert.equal(kills, 1);
+test('a passing Blender run returns its evidence and keeps its log', async t => {
+  const outputRoot = await outputFolder(t);
+  const { evidence } = await runBlender(recipe, { ...standIn, outputRoot });
+  assert.deepEqual(evidence.labs, [{ id: 'BL-001', status: 'passed', value: 1.25 }]);
+  assert.equal(await readLog(outputRoot), 'Building\n');
 });
 
-async function fixture(t, runner) {
-  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-  await once(server, 'listening');
-  const socket = connectAdapter({ endpoint: `ws://127.0.0.1:${server.address().port}`, token: 't'.repeat(32), runner });
-  const [peer] = await once(server, 'connection');
-  const messages = [], waiters = [];
-  peer.on('message', bytes => {
-    const message = JSON.parse(bytes.toString());
-    messages.push(message);
-    for (const waiter of [...waiters]) if (waiter.match(message)) { waiters.splice(waiters.indexOf(waiter), 1); clearTimeout(waiter.timer); waiter.resolve(message); }
-  });
-  const wait = match => {
-    const prior = messages.find(match);
+test('Blender cancellation waits for the process to end and writes its final output', { skip: process.platform === 'win32' }, async t => {
+  standInMode(t, 'hang');
+  const outputRoot = await outputFolder(t);
+  const abort = new AbortController();
+  const task = runBlender(recipe, { ...standIn, outputRoot, signal: abort.signal });
+  const isRunning = async () => (await readdir(outputRoot, { recursive: true })).some(name => name.endsWith('running'));
+  while (!await isRunning()) await new Promise(done => setTimeout(done, 20));
+  abort.abort();
+  await assert.rejects(task, { code: 'OPERATION_CANCELLED' });
+  assert.equal(await readLog(outputRoot), 'Building\nFinal Blender output\n');
+});
+
+test('each cause of a failed Blender run has its own code', async t => {
+  const outputRoot = await outputFolder(t);
+  const run = (mode, options) => { standInMode(t, mode); return runBlender(recipe, { ...standIn, outputRoot, ...options }); };
+  await assert.rejects(run('hang', { timeoutMs: 300 }), { code: 'BLENDER_TIMEOUT', message: /exceeded 0.3 seconds/ });
+  await assert.rejects(run('fail'), { code: 'BLENDER_SCENARIO_FAILED', message: /AssertionError.*blender\.log/ });
+  await assert.rejects(run('no-evidence'), { code: 'BLENDER_EVIDENCE_INVALID' });
+  await assert.rejects(run('other-value'), { code: 'BLENDER_EVIDENCE_INVALID' });
+  await assert.rejects(run('pass', { executable: path.join(outputRoot, 'no-blender') }), { code: 'BLENDER_NOT_FOUND', message: /BLENDER_BIN/ });
+});
+
+/** The controller's end of the adapter's socket. */
+class FakeSocket extends EventTarget {
+  static last;
+  readyState = 1;
+  messages = [];
+  waiters = [];
+  constructor() {
+    super();
+    FakeSocket.last = this;
+    queueMicrotask(() => this.dispatchEvent(new Event('open')));
+  }
+  send(text) {
+    const message = JSON.parse(text);
+    this.messages.push(message);
+    for (const waiter of [...this.waiters]) if (waiter.match(message)) { this.waiters.splice(this.waiters.indexOf(waiter), 1); waiter.resolve(message); }
+  }
+  say(message) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) })); }
+  wait(type, op) {
+    const match = m => m.type === type && (op === undefined || m.op === op);
+    const prior = this.messages.find(match);
     if (prior) return Promise.resolve(prior);
     return new Promise((resolve, reject) => {
-      const waiter = { match, resolve, timer: undefined };
-      waiter.timer = setTimeout(() => { waiters.splice(waiters.indexOf(waiter), 1); reject(new Error(`Timed out; received ${messages.map(m => m.type).join(', ')}`)); }, 3000);
-      waiters.push(waiter);
+      this.waiters.push({ match, resolve });
+      setTimeout(() => reject(new Error(`Timed out waiting for ${type}; received ${this.messages.map(m => m.type).join(', ')}`)), 3000).unref();
     });
-  };
-  const send = message => peer.send(JSON.stringify(message));
-  t.after(async () => { socket.close(); await once(peer, 'close'); await new Promise(resolve => server.close(resolve)); });
-  const hello = await wait(m => m.type === 'hello');
-  assert.equal(hello.token, 't'.repeat(32));
+  }
+  close() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.dispatchEvent(new Event('close'));
+  }
+}
+
+async function connect(t, runner, recording = {}) {
+  const adapter = new CappyAdapter({ ...adapterOptions({ runner, ...recording }), endpoint: 'ws://127.0.0.1:1', token: 't'.repeat(32), WebSocket: FakeSocket });
+  const connected = adapter.connect();
+  const cappy = FakeSocket.last;
+  t.after(async () => { adapter.close(); await adapter.closed; });
+  const hello = await cappy.wait('hello');
+  assert.deepEqual(hello.adapter, { name: 'blender-lab-cappy', version: '0.1.0' });
+  assert.equal(hello.build, 'recipe-v1');
   assert.deepEqual(hello.capabilities, ['scenarios', 'freeform_recording', 'replay']);
-  send({ type: 'welcome', protocol: 1, controller: { name: 'test', version: '0.1.0' } });
-  return { send, wait, messages };
+  cappy.say({ type: 'welcome', protocol: 1, controller: { name: 'test', version: '0.1.0' } });
+  await connected;
+  return cappy;
 }
 
 test('immediate post-welcome preparation, heartbeat, scenario and hashed replay', async t => {
   const recipes = [];
-  const { send, wait } = await fixture(t, async received => { recipes.push(received); return { output: 'test-only', evidence: { lab: received.lab, passed: true } }; });
-  send({ type: 'prepare_scenario', op: 'op1', scenario: recipe.lab.toLowerCase(), parameters: { value: recipe.value } });
-  await wait(m => m.type === 'ready' && m.op === 'op1');
-  send({ type: 'ping', nonce: 'alive' });
-  await wait(m => m.type === 'pong' && m.nonce === 'alive');
-  send({ type: 'start', op: 'op1' });
-  const completed = await wait(m => m.type === 'completed' && m.op === 'op1');
-  assert.deepEqual(await decodeReplay(completed.replay), recipe);
+  const cappy = await connect(t, async received => { recipes.push(received); return passes(received); });
+  cappy.say({ type: 'prepare_scenario', op: 'op1', scenario: recipe.lab.toLowerCase(), parameters: { value: recipe.value } });
+  await cappy.wait('ready', 'op1');
+  cappy.say({ type: 'ping', nonce: 'alive' });
+  assert.equal((await cappy.wait('pong')).nonce, 'alive');
+  cappy.say({ type: 'start', op: 'op1' });
+  const completed = await cappy.wait('completed', 'op1');
+  assert.deepEqual(await decode(completed.replay), recipe);
   assert.equal(completed.result.captured, false);
-  send({ type: 'prepare_replay', op: 'op2', replay: completed.replay });
-  await wait(m => m.type === 'ready' && m.op === 'op2');
-  send({ type: 'start', op: 'op2' });
-  await wait(m => m.type === 'completed' && m.op === 'op2');
+  assert.deepEqual(cappy.messages.filter(m => m.type === 'event').map(m => m.event), ['SCENARIO_STARTED', 'SCENARIO_VERIFIED']);
+  cappy.say({ type: 'prepare_replay', op: 'op2', replay: completed.replay });
+  await cappy.wait('ready', 'op2');
+  cappy.say({ type: 'start', op: 'op2' });
+  await cappy.wait('completed', 'op2');
   assert.deepEqual(recipes, [recipe, recipe]);
 });
 
-test('unknown parameter and failed Blender runner cannot count as success', async t => {
-  const { send, wait, messages } = await fixture(t, async () => { throw new Error('Blender check failed'); });
-  send({ type: 'prepare_scenario', op: 'bad', scenario: 'bl-001', parameters: { secretPath: 'no' } });
-  const rejected = await wait(m => m.type === 'failed' && m.op === 'bad');
-  assert.equal(rejected.code, 'INVALID_PARAMETERS');
-  send({ type: 'prepare_scenario', op: 'fail', scenario: 'bl-001', parameters: {} });
-  await wait(m => m.type === 'ready' && m.op === 'fail');
-  send({ type: 'start', op: 'fail' });
-  assert.equal((await wait(m => m.type === 'failed' && m.op === 'fail')).code, 'BLENDER_SCENARIO_FAILED');
-  assert.equal(messages.some(m => m.type === 'completed'), false);
+test('each request the adapter refuses has its own code', async t => {
+  const cappy = await connect(t, passes, { recordingLab: 'BL-999' });
+  const refusals = {
+    INVALID_PARAMETERS: { type: 'prepare_scenario', scenario: 'bl-001', parameters: { secretPath: 'no' } },
+    SCENARIO_NOT_FOUND: { type: 'prepare_scenario', scenario: 'bl-999', parameters: {} },
+    UNSUPPORTED_PRESENTATION: { type: 'prepare_scenario', scenario: 'bl-001', parameters: {}, presentation: { timeScale: 0.5 } },
+    REPLAY_CORRUPT: { type: 'prepare_replay', replay: { ...encodeReplay(recipe), sha256: '0'.repeat(64) } },
+    REPLAY_UNSUPPORTED: { type: 'prepare_replay', replay: { ...encodeReplay(recipe), format: 'other' } },
+  };
+  for (const [code, message] of Object.entries(refusals)) {
+    cappy.say({ ...message, op: code });
+    assert.equal((await cappy.wait('failed', code)).code, code);
+  }
+  cappy.say({ type: 'record_start', op: 'record' });
+  assert.equal((await cappy.wait('failed', 'record')).code, 'INVALID_PARAMETERS');
+});
+
+test('a failed Blender runner cannot count as success', async t => {
+  const cappy = await connect(t, async () => { throw Object.assign(new Error('Blender check failed'), { code: 'BLENDER_SCENARIO_FAILED' }); });
+  cappy.say({ type: 'prepare_scenario', op: 'fail', scenario: 'bl-001', parameters: {} });
+  await cappy.wait('ready', 'fail');
+  cappy.say({ type: 'start', op: 'fail' });
+  assert.equal((await cappy.wait('failed', 'fail')).code, 'BLENDER_SCENARIO_FAILED');
+  assert.equal(cappy.messages.some(m => m.type === 'completed'), false);
+});
+
+test('an error message from Cappy ends neither the operation nor the connection', async t => {
+  const cappy = await connect(t, passes);
+  cappy.say({ type: 'prepare_scenario', op: 'op', scenario: 'bl-001', parameters: {} });
+  await cappy.wait('ready', 'op');
+  cappy.say({ type: 'error', code: 'PROTOCOL_OUT_OF_STATE', message: 'late', op: 'earlier' });
+  cappy.say({ type: 'start', op: 'op' });
+  await cappy.wait('completed', 'op');
+  assert.equal(cappy.readyState, 1);
 });
 
 test('scripted recording completes with recipe and cancellation suppresses completion', async t => {
-  let resolve;
-  const { send, wait, messages } = await fixture(t, () => new Promise(done => { resolve = done; }));
-  send({ type: 'record_start', op: 'record' });
-  await wait(m => m.type === 'started' && m.op === 'record');
+  let resolve, signal;
+  const cappy = await connect(t, (_recipe, options) => { signal = options.signal; return new Promise(done => { resolve = done; }); });
+  cappy.say({ type: 'record_start', op: 'record' });
+  await cappy.wait('started', 'record');
   resolve({ output: 'test-only', evidence: { passed: true } });
-  const recording = await wait(m => m.type === 'completed' && m.op === 'record');
-  assert.equal((await decodeReplay(recording.replay)).lab, 'BL-001');
-  send({ type: 'prepare_scenario', op: 'cancelled', scenario: 'bl-002', parameters: {} });
-  await wait(m => m.type === 'ready' && m.op === 'cancelled');
-  send({ type: 'start', op: 'cancelled' });
-  await wait(m => m.type === 'started' && m.op === 'cancelled');
-  send({ type: 'cancel', op: 'cancelled' });
-  send({ type: 'ping', nonce: 'after-cancel' });
-  await wait(m => m.type === 'pong' && m.nonce === 'after-cancel');
+  const recording = await cappy.wait('completed', 'record');
+  assert.equal((await decode(recording.replay)).lab, 'BL-001');
+  cappy.say({ type: 'prepare_scenario', op: 'cancelled', scenario: 'bl-002', parameters: {} });
+  await cappy.wait('ready', 'cancelled');
+  cappy.say({ type: 'start', op: 'cancelled' });
+  await cappy.wait('started', 'cancelled');
+  assert.equal(signal.aborted, false);
+  cappy.say({ type: 'cancel', op: 'cancelled' });
+  assert.equal(signal.aborted, true);
   resolve({ output: 'test-only', evidence: { passed: true } });
   await new Promise(done => setTimeout(done, 20));
-  assert.equal(messages.some(m => m.type === 'completed' && m.op === 'cancelled'), false);
+  assert.equal(cappy.messages.some(m => m.type === 'completed' && m.op === 'cancelled'), false);
+});
+
+test('stopping a recording before Blender has verified it fails the recording', async t => {
+  const cappy = await connect(t, (_recipe, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason))));
+  cappy.say({ type: 'record_start', op: 'record' });
+  await cappy.wait('started', 'record');
+  cappy.say({ type: 'stop', op: 'record' });
+  assert.equal((await cappy.wait('failed', 'record')).code, 'EARLY_STOP');
 });
